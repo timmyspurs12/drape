@@ -10,7 +10,7 @@ DRAPE is an AI-powered visual try-on experience for pre-loved fashion. A shopper
 
 - **Live application:** https://drape-smoky.vercel.app/
 - **Source repository:** https://github.com/timmyspurs12/drape
-- **Public demo video:** add the final YouTube or Vimeo URL here before submitting on Devpost. The prepared film is 1 minute 57 seconds; the local MP4 file itself is not a public video URL.
+- **Demo video:** https://youtu.be/YZk2SZOOhSM (YouTube). The prepared film is 1 minute 57 seconds. Confirm the video's visibility is Public or Unlisted and that playback works when signed out before submitting.
 
 ## Hackathon submission
 
