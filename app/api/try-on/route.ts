@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { ClothsyApiError, getClothsyProvider } from "@/lib/clothsy/provider";
 import { MAX_IMAGE_BYTES, prepareImage } from "@/lib/images/prepare";
 
 export const runtime = "nodejs";
@@ -18,10 +19,31 @@ function isFile(value: ImageFormField): value is File {
 }
 
 function response(message: string, code: string, status: number) {
-  return NextResponse.json({ ok: false, code, message }, { status });
+  return NextResponse.json(
+    { ok: false, code, message },
+    { status, headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+function providerStatus(error: ClothsyApiError): number {
+  if (error.code === "INSUFFICIENT_CREDITS") return 402;
+  if (error.code === "RATE_LIMITED") return 429;
+  if (error.status === 413) return 413;
+  if (error.status === 422) return 422;
+  if (error.status === 504) return 504;
+  if (error.status === 401 || error.status >= 500) return 503;
+  return 502;
 }
 
 export async function POST(request: Request) {
+  if (!process.env.CLOTHSY_API_KEY) {
+    return response(
+      "Clothsy is not configured yet. Your photos were not sent and no credit was used.",
+      "CLOTHSY_KEY_MISSING",
+      503,
+    );
+  }
+
   let form: FormData;
   try {
     form = await request.formData();
@@ -32,19 +54,20 @@ export async function POST(request: Request) {
   const person = form.get("personPhoto");
   const garment = form.get("garmentPhoto");
   const consent = form.get("consent") === "true";
-  const volumeShift = Number(form.get("volumeShift"));
+  const garmentTitle = String(form.get("garmentTitle") ?? "").trim().slice(0, 120);
   const idempotencyKey = request.headers.get("Idempotency-Key")?.trim();
 
   if (!isFile(person) || !isFile(garment)) {
     return response("Add both a person photo and a garment photo.", "MISSING_IMAGE", 400);
   }
   if (!consent) {
-    return response("Confirm adult status and permission before any photo is processed.", "CONSENT_REQUIRED", 400);
+    return response(
+      "Confirm the adult photo, image rights and Clothsy's 90-day data use before uploading.",
+      "CONSENT_REQUIRED",
+      400,
+    );
   }
-  if (![2, 3, 4].includes(volumeShift)) {
-    return response("Choose a simulated volume adjustment between 2% and 4%.", "INVALID_VOLUME_SHIFT", 400);
-  }
-  if (!idempotencyKey || idempotencyKey.length > 160) {
+  if (!idempotencyKey || !/^[A-Za-z0-9_-]{8,128}$/.test(idempotencyKey)) {
     return response("The request could not be identified safely. Please try again.", "INVALID_IDEMPOTENCY_KEY", 400);
   }
 
@@ -53,7 +76,7 @@ export async function POST(request: Request) {
       return response("Use a JPEG, PNG, WebP or AVIF image.", "UNSUPPORTED_IMAGE_TYPE", 415);
     }
     if (file.size === 0 || file.size > MAX_IMAGE_BYTES) {
-      return response("Each image must be smaller than 2 MB after browser compression.", "IMAGE_SIZE_LIMIT", 413);
+      return response("Each source image must be 2 MB or smaller after browser compression.", "IMAGE_SIZE_LIMIT", 413);
     }
   }
 
@@ -63,31 +86,27 @@ export async function POST(request: Request) {
       prepareImage(Buffer.from(await garment.arrayBuffer())),
     ]);
 
-    // Intentionally do not forward images or spend credits until the provider
-    // adapter is verified against Clothsy's official API documentation.
-    if (!process.env.CLOTHSY_API_KEY) {
-      return response(
-        "Both photos passed local image checks. Clothsy is not connected yet, so no photo has been sent and no credit has been used.",
-        "CLOTHSY_KEY_MISSING",
-        503,
-      );
-    }
+    const provider = getClothsyProvider();
+    const job = await provider.createTryOn({
+      personImage: personPrepared.bytes,
+      garmentImage: garmentPrepared.bytes,
+      garmentTitle: garmentTitle || undefined,
+      consent: true,
+      idempotencyKey,
+    });
 
     return NextResponse.json(
-      {
-        ok: false,
-        code: "CLOTHSY_ADAPTER_PENDING",
-        message:
-          "The server has a Clothsy key, but the verified provider adapter is not complete. No photos were sent and no credit was used.",
-        prepared: {
-          person: { width: personPrepared.width, height: personPrepared.height, format: personPrepared.format },
-          garment: { width: garmentPrepared.width, height: garmentPrepared.height, format: garmentPrepared.format },
-        },
-      },
-      { status: 501 },
+      { ok: true, jobId: job.id, status: job.status },
+      { status: 202, headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {
-    const message = error instanceof Error ? error.message : "An image could not be decoded.";
+    if (error instanceof ClothsyApiError) {
+      return response(error.message, error.code, providerStatus(error));
+    }
+    if (error instanceof Error && error.message === "CLOTHSY_API_KEY is not configured.") {
+      return response("Clothsy is not configured yet. Your photos were not sent and no credit was used.", "CLOTHSY_KEY_MISSING", 503);
+    }
+    const message = error instanceof Error ? error.message : "An image could not be prepared.";
     return response(message, "IMAGE_PREPARATION_FAILED", 422);
   }
 }
