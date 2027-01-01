@@ -271,6 +271,7 @@ export default function DrapeWorkbench() {
   function setUpload(kind: UploadKind, file: File) {
     setResultUrl(null);
     setActiveJobId(null);
+    setConsent(false);
     setRequestUnconfirmed(Boolean(pendingRequestRef.current));
     try {
       window.sessionStorage.removeItem("drape-active-job");
@@ -292,6 +293,7 @@ export default function DrapeWorkbench() {
   function clearUpload(kind: UploadKind) {
     setResultUrl(null);
     setActiveJobId(null);
+    setConsent(false);
     setRequestUnconfirmed(Boolean(pendingRequestRef.current));
     try {
       window.sessionStorage.removeItem("drape-active-job");
@@ -627,7 +629,7 @@ export default function DrapeWorkbench() {
 
               <div className="consent-row">
                 <label className="consent-control">
-                  <input type="checkbox" checked={consent} disabled={submitting || Boolean(activeJobId) || requestUnconfirmed} onChange={(event) => setConsent(event.target.checked)} />
+                  <input type="checkbox" checked={consent} disabled={submitting || Boolean(activeJobId)} onChange={(event) => setConsent(event.target.checked)} />
                   <span className="checkmark" aria-hidden="true" />
                   <span>I confirm the person pictured is 18 or older and has agreed to this try-on. I have the right to use the garment image. I understand both photos and the generated result are sent to Clothsy AI and retained for 90 days for quality checks and AI training/improvement. I understand the generated result has a temporary link that anyone with the link can open for 24 hours.</span>
                 </label>
