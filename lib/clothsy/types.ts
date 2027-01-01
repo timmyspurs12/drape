@@ -1,17 +1,18 @@
+export type TryOnStatus = "pending" | "success" | "failed";
+
 export type TryOnInput = {
   personImage: Buffer;
   garmentImage: Buffer;
   garmentTitle?: string;
   consent: true;
   idempotencyKey: string;
-  volumeShiftPercent: 2 | 3 | 4;
 };
 
 export type TryOnJob = {
   id: string;
-  status: "queued" | "processing" | "completed" | "failed";
-  resultUrl?: string;
-  createdAt?: string;
+  status: TryOnStatus;
+  resultUrl?: string | null;
+  message?: string;
 };
 
 export interface ClothsyProvider {

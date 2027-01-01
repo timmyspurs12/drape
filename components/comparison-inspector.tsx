@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 
 export type NormalizedRegion = {
   x: number;
@@ -11,103 +11,29 @@ export type NormalizedRegion = {
   height: number;
 };
 
-export type RenderAsset = {
-  /** Browser-safe preview URL for an actual provider result. */
-  src: string;
-  /** The same actual result as a File, used for server-side analysis. */
-  file: File;
-};
-
-export type RenderPair = {
-  less: RenderAsset;
-  more: RenderAsset;
-};
-
-type InspectorProps = {
-  view: "compare" | "change";
-  renderPair: RenderPair | null;
-  sourceGarmentPreview: string | null;
-  volumeShift: 2 | 3 | 4;
-};
-
 type PanPoint = { x: number; y: number };
 type PointerAction =
   | { kind: "select"; start: PanPoint }
   | { kind: "pan"; start: PanPoint; origin: PanPoint }
   | null;
 
-type AnalysisResult = {
-  similarityPercent: number;
-  hammingDistance: number;
-  bitsCompared: number;
-  method: string;
-  interpretation: string;
+type InspectorProps = {
+  view: "compare" | "change";
+  resultUrl: string | null;
+  sourceGarmentPreview: string | null;
 };
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
 }
 
-/** Calculate an 8×8 DCT perceptual hash from a manually selected render crop. */
-async function hashRenderRegion(file: File, region: NormalizedRegion): Promise<number[]> {
-  if (typeof createImageBitmap !== "function") {
-    throw new Error("This browser cannot decode the render for local analysis.");
-  }
-  const bitmap = await createImageBitmap(file);
-  try {
-    const sx = Math.min(bitmap.width - 1, Math.floor(region.x * bitmap.width));
-    const sy = Math.min(bitmap.height - 1, Math.floor(region.y * bitmap.height));
-    const sw = Math.max(1, Math.min(bitmap.width - sx, Math.round(region.width * bitmap.width)));
-    const sh = Math.max(1, Math.min(bitmap.height - sy, Math.round(region.height * bitmap.height)));
-    if (sw < 16 || sh < 16) throw new Error("Select a larger garment region before analysing.");
-
-    const canvas = document.createElement("canvas");
-    canvas.width = 32;
-    canvas.height = 32;
-    const context = canvas.getContext("2d", { willReadFrequently: true });
-    if (!context) throw new Error("The browser could not prepare the region for analysis.");
-    context.drawImage(bitmap, sx, sy, sw, sh, 0, 0, 32, 32);
-    const pixels = context.getImageData(0, 0, 32, 32).data;
-    const grayscale = new Float64Array(32 * 32);
-    for (let index = 0; index < grayscale.length; index += 1) {
-      const offset = index * 4;
-      grayscale[index] = 0.299 * pixels[offset] + 0.587 * pixels[offset + 1] + 0.114 * pixels[offset + 2];
-    }
-
-    const basis = Array.from({ length: 8 }, (_, frequency) =>
-      Array.from({ length: 32 }, (_, position) => Math.cos(((2 * position + 1) * frequency * Math.PI) / 64)),
-    );
-    const coefficients: number[] = [];
-    for (let v = 0; v < 8; v += 1) {
-      for (let u = 0; u < 8; u += 1) {
-        if (u === 0 && v === 0) continue;
-        let sum = 0;
-        for (let y = 0; y < 32; y += 1) {
-          for (let x = 0; x < 32; x += 1) {
-            sum += grayscale[y * 32 + x] * basis[u][x] * basis[v][y];
-          }
-        }
-        coefficients.push(sum);
-      }
-    }
-    const sorted = [...coefficients].sort((a, b) => a - b);
-    const median = sorted[Math.floor(sorted.length / 2)];
-    return coefficients.map((coefficient) => Number(coefficient > median));
-  } finally {
-    bitmap.close();
-  }
-}
-
-function Icon({ name }: { name: "plus" | "minus" | "fit" | "move" | "crop" | "compare" | "wipe" | "analyse" }) {
-  const paths: Record<typeof name, ReactNode> = {
+function Icon({ name }: { name: "plus" | "minus" | "fit" | "move" | "crop" }) {
+  const paths = {
     plus: <><path d="M12 5v14M5 12h14" /></>,
     minus: <path d="M5 12h14" />,
     fit: <><rect x="4" y="4" width="16" height="16" rx="2" /><path d="M8 4v4H4m16 4h-4v4" /></>,
     move: <><path d="M12 3v18M3 12h18" /><path d="m8 7 4-4 4 4m-8 10 4 4 4-4M7 8l-4 4 4 4m10-8 4 4-4 4" /></>,
     crop: <><path d="M7 3v14a2 2 0 0 0 2 2h12M3 7h14a2 2 0 0 1 2 2v12" /></>,
-    compare: <><rect x="3" y="4" width="8" height="16" rx="1.5" /><rect x="13" y="4" width="8" height="16" rx="1.5" /></>,
-    wipe: <><path d="M4 4v16M20 4v16M4 12h16" /><path d="m9 8 3 4-3 4m6-8-3 4 3 4" /></>,
-    analyse: <><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.5 4.5M8 11h5.5M10.75 8.25v5.5" /></>,
   };
   return <svg viewBox="0 0 24 24" aria-hidden="true">{paths[name]}</svg>;
 }
@@ -121,7 +47,6 @@ function ImageRegionInspector({
   label: string;
   onRegionChange: (region: NormalizedRegion | null) => void;
 }) {
-  const stageRef = useRef<HTMLDivElement>(null);
   const pointerAction = useRef<PointerAction>(null);
   const [aspectRatio, setAspectRatio] = useState(0.78);
   const [tool, setTool] = useState<"select" | "pan">("select");
@@ -241,7 +166,6 @@ function ImageRegionInspector({
         </div>
       </div>
       <div
-        ref={stageRef}
         className={`ci-region-stage ci-tool-${tool}${zoom > 1 && tool === "pan" ? " is-zoomed" : ""}`}
         style={{ aspectRatio: String(aspectRatio) }}
         onPointerDown={handlePointerDown}
@@ -279,7 +203,7 @@ function ImageRegionInspector({
             <div className="ci-region-readout">
               <strong>Selection ready</strong>
               <span>{Math.round(region.width * 100)}% × {Math.round(region.height * 100)}% of image</span>
-              <button type="button" onClick={() => { setRegion(null); onRegionChange(null); }}>Clear selection</button>
+              <button type="button" onClick={() => { setRegion(null); reportRegion(null); }}>Clear selection</button>
             </div>
           </>
         ) : (
@@ -290,36 +214,8 @@ function ImageRegionInspector({
   );
 }
 
-function EmptyRender({ letter, title, description, shift }: { letter: string; title: string; description: string; shift: string }) {
-  return (
-    <article className="ci-render-card">
-      <div className="ci-render-head">
-        <span className="ci-render-letter">{letter}</span>
-        <div><h4>{title}</h4><p>Controlled visual variation</p></div>
-        <strong>{shift}</strong>
-      </div>
-      <div className="ci-render-empty">
-        <div className="ci-empty-crosshair" aria-hidden="true"><i /><i /></div>
-        <span className="ci-empty-orbit" aria-hidden="true"><i /></span>
-        <strong>Waiting for a real render</strong>
-        <p>{description}</p>
-        <small>NO PLACEHOLDER IMAGE · NO CREDIT USED</small>
-      </div>
-    </article>
-  );
-}
-
-function ActualRenderFrame({
-  src,
-  alt,
-  zoom,
-  pan,
-  onPanStart,
-  onPanMove,
-  onPanEnd,
-}: {
+function ActualRenderFrame({ src, zoom, pan, onPanStart, onPanMove, onPanEnd }: {
   src: string;
-  alt: string;
   zoom: number;
   pan: PanPoint;
   onPanStart: (event: ReactPointerEvent<HTMLDivElement>) => void;
@@ -329,38 +225,24 @@ function ActualRenderFrame({
   return (
     <div className="ci-actual-render-frame" onPointerDown={onPanStart} onPointerMove={onPanMove} onPointerUp={onPanEnd} onPointerCancel={onPanEnd}>
       <div className="ci-actual-render-transform" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}>
-        <Image src={src} alt={alt} fill unoptimized sizes="(max-width: 900px) 90vw, 560px" />
+        <Image src={src} alt="AI-generated Clothsy virtual try-on result" fill unoptimized sizes="(max-width: 900px) 90vw, 760px" />
       </div>
       <span className="ci-pan-hint">{zoom > 1 ? "DRAG TO PAN" : "ZOOM TO INSPECT"}</span>
     </div>
   );
 }
 
-export default function ComparisonInspector({ view, renderPair, sourceGarmentPreview, volumeShift }: InspectorProps) {
-  const [comparisonMode, setComparisonMode] = useState<"side-by-side" | "wipe">("side-by-side");
-  const [wipePosition, setWipePosition] = useState(50);
+export default function ComparisonInspector({ view, resultUrl, sourceGarmentPreview }: InspectorProps) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<PanPoint>({ x: 0, y: 0 });
   const panPointer = useRef<{ id: number; x: number; y: number; origin: PanPoint } | null>(null);
-  const [region, setRegion] = useState<NormalizedRegion | null>(null);
-  const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
-  const [analysisState, setAnalysisState] = useState<"idle" | "running" | "error">("idle");
-  const [analysisMessage, setAnalysisMessage] = useState("");
-  const [layerOpacity, setLayerOpacity] = useState(50);
+  const [selectedRegion, setSelectedRegion] = useState<NormalizedRegion | null>(null);
 
   useEffect(() => {
-    setRegion(null);
-    setAnalysis(null);
-    setAnalysisMessage("");
     setZoom(1);
     setPan({ x: 0, y: 0 });
-  }, [renderPair]);
-
-  const handleRegionChange = useCallback((nextRegion: NormalizedRegion | null) => {
-    setRegion(nextRegion);
-    setAnalysis(null);
-    setAnalysisMessage("");
-  }, []);
+    setSelectedRegion(null);
+  }, [resultUrl]);
 
   function startPan(event: ReactPointerEvent<HTMLDivElement>) {
     if (zoom <= 1 || (event.target as HTMLElement).closest("input, button, label")) return;
@@ -383,140 +265,83 @@ export default function ComparisonInspector({ view, renderPair, sourceGarmentPre
     if (zoom + delta <= 1) setPan({ x: 0, y: 0 });
   }
 
-  async function analyseRegion() {
-    if (!renderPair || !region || analysisState === "running") return;
-    setAnalysisState("running");
-    setAnalysis(null);
-    setAnalysisMessage("");
-    try {
-      // The actual provider result files are already in this browser state.
-      // Hash them locally; do not upload them again for analysis.
-      const [hashA, hashB] = await Promise.all([
-        hashRenderRegion(renderPair.less.file, region),
-        hashRenderRegion(renderPair.more.file, region),
-      ]);
-      const hammingDistance = hashA.reduce((distance, bit, index) => distance + (bit === hashB[index] ? 0 : 1), 0);
-      const bitsCompared = hashA.length;
-      const similarityPercent = Math.round(((bitsCompared - hammingDistance) / bitsCompared) * 100);
-      setAnalysis({
-        similarityPercent,
-        hammingDistance,
-        bitsCompared,
-        method: "Local pHash · 8×8 DCT",
-        interpretation: "This compares low-frequency visual patterns in the same normalized crop of the two supplied renders.",
-      });
-      setAnalysisState("idle");
-    } catch (error) {
-      setAnalysisState("error");
-      setAnalysisMessage(error instanceof Error ? error.message : "The region analysis failed. Try again.");
-    }
-  }
-
   if (view === "compare") {
     return (
       <div className="ci-workspace">
         <div className="ci-toolbar">
-          <div className="ci-mode-switch" role="group" aria-label="Comparison layout">
-            <button type="button" className={comparisonMode === "side-by-side" ? "is-active" : ""} onClick={() => setComparisonMode("side-by-side")} aria-pressed={comparisonMode === "side-by-side"}>
-              <Icon name="compare" /> Side by side
-            </button>
-            <button type="button" className={comparisonMode === "wipe" ? "is-active" : ""} onClick={() => setComparisonMode("wipe")} disabled={!renderPair} aria-pressed={comparisonMode === "wipe"} title={renderPair ? "Reveal one render against the other" : "Available after both genuine renders are available"}>
-              <Icon name="wipe" /> Wipe
-            </button>
+          <div className="ci-mode-switch" aria-label="Result view">
+            <span className="is-active">AI try-on result</span>
           </div>
-          <div className="ci-zoom-tools" aria-label="Comparison zoom controls">
-            <button type="button" onClick={() => changeZoom(-0.25)} disabled={!renderPair || zoom <= 1} aria-label="Zoom out"><Icon name="minus" /></button>
+          <div className="ci-zoom-tools" aria-label="Result zoom controls">
+            <button type="button" onClick={() => changeZoom(-0.25)} disabled={!resultUrl || zoom <= 1} aria-label="Zoom out"><Icon name="minus" /></button>
             <span>{Math.round(zoom * 100)}%</span>
-            <button type="button" onClick={() => changeZoom(0.25)} disabled={!renderPair || zoom >= 3} aria-label="Zoom in"><Icon name="plus" /></button>
-            <button type="button" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!renderPair} aria-label="Fit images"><Icon name="fit" /></button>
+            <button type="button" onClick={() => changeZoom(0.25)} disabled={!resultUrl || zoom >= 3} aria-label="Zoom in"><Icon name="plus" /></button>
+            <button type="button" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} disabled={!resultUrl} aria-label="Fit image"><Icon name="fit" /></button>
           </div>
         </div>
 
-        {renderPair && comparisonMode === "wipe" ? (
-          <div className="ci-wipe-block">
-            <div className="ci-wipe-stage" onPointerDown={startPan} onPointerMove={movePan} onPointerUp={endPan} onPointerCancel={endPan}>
-              <div className="ci-wipe-base" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}><Image src={renderPair.less.src} alt="Less-volume Clothsy result" fill unoptimized sizes="(max-width: 900px) 90vw, 900px" /></div>
-              <div className="ci-wipe-overlay" style={{ clipPath: `inset(0 ${100 - wipePosition}% 0 0)`, transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}><Image src={renderPair.more.src} alt="More-volume Clothsy result" fill unoptimized sizes="(max-width: 900px) 90vw, 900px" /></div>
-              <div className="ci-wipe-divider" style={{ left: `${wipePosition}%` }}><span>DRAG</span></div>
-              <label className="ci-wipe-input-label">Reveal comparison</label>
-              <input className="ci-wipe-input" type="range" min="5" max="95" value={wipePosition} onChange={(event) => setWipePosition(Number(event.target.value))} aria-label="Move comparison reveal divider" />
-              <span className="ci-wipe-tag ci-wipe-tag-a">LESS VOLUME</span>
-              <span className="ci-wipe-tag ci-wipe-tag-b">MORE VOLUME</span>
-            </div>
-            <p className="ci-helper-copy">Move the divider to reveal each actual output. Drag either image after zooming to inspect the same area.</p>
+        {resultUrl ? (
+          <div className="ci-side-grid">
+            <article className="ci-render-card" style={{ gridColumn: "1 / -1", width: "100%" }}>
+              <div className="ci-render-head">
+                <span className="ci-render-letter">AI</span>
+                <div><h4>Clothsy try-on</h4><p>Generated from your two source photographs</p></div>
+                <strong>PREVIEW</strong>
+              </div>
+              <ActualRenderFrame src={resultUrl} zoom={zoom} pan={pan} onPanStart={startPan} onPanMove={movePan} onPanEnd={endPan} />
+              <p className="ci-helper-copy">AI-generated virtual try-on preview made with Clothsy AI. Fit, colour and drape may differ from the real garment.</p>
+            </article>
           </div>
         ) : (
           <div className="ci-side-grid">
-            {renderPair ? (
-              <>
-                <article className="ci-render-card">
-                  <div className="ci-render-head"><span className="ci-render-letter">A</span><div><h4>Less volume</h4><p>Controlled visual variation</p></div><strong>−{volumeShift}%</strong></div>
-                  <ActualRenderFrame src={renderPair.less.src} alt="Actual Clothsy result with less simulated volume" zoom={zoom} pan={pan} onPanStart={startPan} onPanMove={movePan} onPanEnd={endPan} />
-                </article>
-                <article className="ci-render-card">
-                  <div className="ci-render-head"><span className="ci-render-letter">B</span><div><h4>More volume</h4><p>Controlled visual variation</p></div><strong>+{volumeShift}%</strong></div>
-                  <ActualRenderFrame src={renderPair.more.src} alt="Actual Clothsy result with more simulated volume" zoom={zoom} pan={pan} onPanStart={startPan} onPanMove={movePan} onPanEnd={endPan} />
-                </article>
-              </>
-            ) : (
-              <>
-                <EmptyRender letter="A" title="Less volume" description="The first genuine Clothsy output will appear here when the provider is connected." shift={`−${volumeShift}%`} />
-                <EmptyRender letter="B" title="More volume" description="The paired Clothsy output will appear here. DRAPE will not fill this space with a mock render." shift={`+${volumeShift}%`} />
-              </>
-            )}
+            <article className="ci-render-card" style={{ gridColumn: "1 / -1", width: "100%" }}>
+              <div className="ci-render-head">
+                <span className="ci-render-letter">AI</span>
+                <div><h4>Your try-on result</h4><p>One genuine provider-generated image</p></div>
+                <strong>WAITING</strong>
+              </div>
+              <div className="ci-render-empty">
+                <div className="ci-empty-crosshair" aria-hidden="true"><i /><i /></div>
+                <span className="ci-empty-orbit" aria-hidden="true"><i /></span>
+                <strong>No AI result yet</strong>
+                <p>Add a person photo and a garment photo, confirm consent, then start a try-on. The real Clothsy result will appear here.</p>
+                <small>NO PLACEHOLDER IMAGE · NO SIMULATED FIT</small>
+              </div>
+            </article>
           </div>
         )}
-        {!renderPair && <p className="ci-lock-note">Zoom, pan and wipe comparison unlock when both genuine Clothsy images are available. No placeholder renders are used.</p>}
       </div>
     );
   }
 
-  const inspectSource = renderPair ? renderPair.less.src : sourceGarmentPreview;
-  const inspectLabel = renderPair ? "Render A · Less volume" : "Seller garment · Source image";
+  const inspectSource = resultUrl ?? sourceGarmentPreview;
+  const inspectLabel = resultUrl ? "Clothsy AI try-on result" : "Seller garment · Source image";
 
   return (
     <div className="ci-change-workspace">
       <div className="ci-change-intro">
-        <div><span className="ci-eyebrow">IMAGE DIFFERENCE ANALYSIS</span><h4>Inspect the garment region.</h4><p>{renderPair ? "Mark the same garment area in the first render. DRAPE will compare the corresponding crop in both genuine outputs." : "Inspect the seller’s garment photo now. The two-render consistency analysis stays locked until genuine Clothsy outputs exist."}</p></div>
-        <span className={`ci-analysis-state${renderPair ? " is-ready" : ""}`}><i />{renderPair ? "Two results available" : "Waiting for two results"}</span>
+        <div>
+          <span className="ci-eyebrow">GARMENT DETAIL INSPECTION</span>
+          <h4>Inspect the garment image.</h4>
+          <p>{resultUrl ? "Select and zoom into a region of the generated try-on image. This is a manual visual inspection, not automated fit or garment-accuracy analysis." : "Inspect the seller’s garment photo while the try-on is being prepared. The generated result will replace this source image when it is ready."}</p>
+        </div>
+        <span className={`ci-analysis-state${resultUrl ? " is-ready" : ""}`}><i />{resultUrl ? "AI result available" : "Source image"}</span>
       </div>
 
-      {renderPair && (
-        <div className="ci-layer-compare">
-          <div className="ci-layer-stage">
-            <Image src={renderPair.less.src} alt="Less-volume Clothsy result beneath the layer" fill unoptimized sizes="(max-width: 900px) 90vw, 720px" />
-            <div className="ci-layer-overlay" style={{ opacity: layerOpacity / 100 }}>
-              <Image src={renderPair.more.src} alt="More-volume Clothsy result overlay" fill unoptimized sizes="(max-width: 900px) 90vw, 720px" />
-            </div>
-            <span className="ci-layer-tag ci-layer-tag-a">LESS VOLUME</span>
-            <span className="ci-layer-tag ci-layer-tag-b">MORE VOLUME · {layerOpacity}%</span>
-          </div>
-          <label className="ci-opacity-control">
-            <span>Change-layer opacity</span>
-            <input type="range" min="0" max="100" step="1" value={layerOpacity} onChange={(event) => setLayerOpacity(Number(event.target.value))} />
-            <strong>{layerOpacity}%</strong>
-          </label>
-        </div>
-      )}
-
       {inspectSource ? (
-        <ImageRegionInspector src={inspectSource} label={inspectLabel} onRegionChange={handleRegionChange} />
+        <ImageRegionInspector src={inspectSource} label={inspectLabel} onRegionChange={setSelectedRegion} />
       ) : (
         <div className="ci-inspector-empty"><strong>Garment image not selected</strong><p>Add the seller’s garment photo in Source images. You’ll be able to zoom in and select a detail region here.</p></div>
       )}
 
       <div className="ci-analysis-rail">
         <div className="ci-analysis-copy">
-          <span className="ci-eyebrow">PERCEPTUAL CHECK</span>
-          <strong>{analysis ? `${analysis.similarityPercent}% regional similarity` : "No similarity score yet"}</strong>
-          <p>{analysis ? `${analysis.method}: ${analysis.hammingDistance} of ${analysis.bitsCompared} perceptual bits differ. ${analysis.interpretation}` : renderPair ? "Select a garment region to compare the corresponding area in both real outputs." : "This measure is calculated only from two real render files. Selecting a region in the source photo is for inspection only."}</p>
+          <span className="ci-eyebrow">MANUAL INSPECTION</span>
+          <strong>{selectedRegion ? "Region selected" : "No region selected"}</strong>
+          <p>{selectedRegion ? `${Math.round(selectedRegion.width * 100)}% × ${Math.round(selectedRegion.height * 100)}% of the image is selected for closer viewing.` : "Select a region to inspect a garment detail. DRAPE does not calculate fit, size or garment accuracy from this selection."}</p>
         </div>
-        <button className="ci-analyse-button" type="button" onClick={analyseRegion} disabled={!renderPair || !region || analysisState === "running"}>
-          {analysisState === "running" ? "Analysing region…" : "Analyse selected region"}<Icon name="analyse" />
-        </button>
       </div>
-      {analysisMessage && <p className="ci-analysis-error" role="alert">{analysisMessage}</p>}
-      <p className="ci-analysis-disclaimer">Analysis runs locally in this browser; the render files are not uploaded again. Perceptual similarity is a low-level image comparison, not a judgement of garment identity, visual accuracy, physical sizing or fit.</p>
+      <p className="ci-analysis-disclaimer">Region selection and zoom are visual inspection tools only. No automated garment segmentation, size inference or fit assessment is performed.</p>
     </div>
   );
 }

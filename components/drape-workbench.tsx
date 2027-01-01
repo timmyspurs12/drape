@@ -1,21 +1,23 @@
 "use client";
 
 import Image from "next/image";
-import ComparisonInspector, { type RenderPair } from "./comparison-inspector";
+import ComparisonInspector from "./comparison-inspector";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 type UploadKind = "person" | "garment";
-type ApiState = "checking" | "waiting-for-credentials" | "adapter-pending";
+type ApiState = "checking" | "waiting-for-credentials" | "configured";
 type Notice = { kind: "info" | "error" | "success"; text: string } | null;
 
 const MAX_BROWSER_EDGE = 1800;
 const MAX_BROWSER_BYTES = 1_850_000;
+const PENDING_REQUEST_STORAGE_KEY = "drape-pending-try-on";
 
-async function buildIdempotencyKey(
+type PendingTryOnRequest = { key: string; fingerprint: string; title: string };
+
+async function buildRequestFingerprint(
   person: File,
   garment: File,
-  garmentTitle: string,
-  volumeShift: number,
+  title: string,
 ): Promise<string> {
   const [personDigest, garmentDigest] = await Promise.all([
     crypto.subtle.digest("SHA-256", await person.arrayBuffer()),
@@ -23,15 +25,27 @@ async function buildIdempotencyKey(
   ]);
   const hexOf = (digest: ArrayBuffer) =>
     Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-  const requestIdentity = JSON.stringify({
-    version: 1,
+  const identity = JSON.stringify({
     person: hexOf(personDigest),
     garment: hexOf(garmentDigest),
-    title: garmentTitle.trim(),
-    volumeShift,
+    title: title.trim(),
   });
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(requestIdentity));
-  return `drape-${hexOf(digest)}`;
+  return hexOf(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity)));
+}
+
+function parsePendingTryOnRequest(value: string | null): PendingTryOnRequest | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as Partial<PendingTryOnRequest>;
+    if (
+      typeof parsed.key === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(parsed.key) &&
+      typeof parsed.fingerprint === "string" && /^[a-f0-9]{64}$/.test(parsed.fingerprint) &&
+      typeof parsed.title === "string" && parsed.title.length <= 120
+    ) {
+      return { key: parsed.key, fingerprint: parsed.fingerprint, title: parsed.title };
+    }
+  } catch { /* Ignore malformed session state. */ }
+  return null;
 }
 
 async function compressForUpload(file: File): Promise<File> {
@@ -131,7 +145,7 @@ function UploadCard({
         <div className="asset-kind-icon">{isPerson ? <PersonIcon /> : <GarmentIcon />}</div>
         <div className="asset-kind-copy">
           <h3>{isPerson ? "Your photo" : "Garment photo"}</h3>
-          <p>{isPerson ? "Full-length works best" : "Listing, hanger or flat-lay"}</p>
+          <p>{isPerson ? "One adult · full-length works best" : "One garment · listing, hanger or flat-lay"}</p>
         </div>
         <span className={`asset-state${file ? " is-ready" : ""}`}><i />{file ? "Ready" : "Required"}</span>
       </div>
@@ -146,6 +160,7 @@ function UploadCard({
           onDrop={(event) => {
             event.preventDefault();
             setDragging(false);
+            if (busy || preparing) return;
             const dropped = event.dataTransfer.files?.[0];
             if (dropped) void accept(dropped);
           }}
@@ -175,7 +190,7 @@ function UploadCard({
             <span>{(file.size / 1024).toFixed(0)} KB · compressed and ready</span>
             <span className="asset-file-ready"><i /> Image selected</span>
           </div>
-          <button className="asset-remove" type="button" onClick={onClear} aria-label={`Remove ${isPerson ? "person" : "garment"} photo`}>×</button>
+          <button className="asset-remove" type="button" onClick={onClear} disabled={busy} aria-label={`Remove ${isPerson ? "person" : "garment"} photo`}>×</button>
         </div>
       )}
     </article>
@@ -189,13 +204,15 @@ export default function DrapeWorkbench() {
   const [personPreview, setPersonPreview] = useState<string | null>(null);
   const [garmentPreview, setGarmentPreview] = useState<string | null>(null);
   const [garmentTitle, setGarmentTitle] = useState("");
-  const [volumeShift, setVolumeShift] = useState<2 | 3 | 4>(3);
   const [consent, setConsent] = useState(false);
   const [apiState, setApiState] = useState<ApiState>("checking");
   const [notice, setNotice] = useState<Notice>(null);
   const [submitting, setSubmitting] = useState(false);
   const [activeView, setActiveView] = useState<"compare" | "change">("compare");
-  const [renderPair, setRenderPair] = useState<RenderPair | null>(null);
+  const [resultUrl, setResultUrl] = useState<string | null>(null);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [requestUnconfirmed, setRequestUnconfirmed] = useState(false);
+  const pendingRequestRef = useRef<PendingTryOnRequest | null>(null);
   const objectUrls = useRef<string[]>([]);
 
   useEffect(() => {
@@ -209,10 +226,26 @@ export default function DrapeWorkbench() {
 
   useEffect(() => {
     let active = true;
+    try {
+      const savedJobId = window.sessionStorage.getItem("drape-active-job");
+      if (savedJobId) {
+        setActiveJobId(savedJobId);
+        window.sessionStorage.removeItem(PENDING_REQUEST_STORAGE_KEY);
+      } else {
+        const pending = parsePendingTryOnRequest(
+          window.sessionStorage.getItem(PENDING_REQUEST_STORAGE_KEY),
+        );
+        if (pending) {
+          pendingRequestRef.current = pending;
+          setGarmentTitle(pending.title);
+          setRequestUnconfirmed(true);
+        }
+      }
+    } catch { /* Session storage is optional. */ }
     fetch("/api/status", { cache: "no-store" })
       .then((response) => response.json())
-      .then((data: { state?: ApiState }) => {
-        if (active) setApiState(data.state ?? "waiting-for-credentials");
+      .then((data: { state?: string }) => {
+        if (active) setApiState(data.state === "configured" ? "configured" : "waiting-for-credentials");
       })
       .catch(() => { if (active) setApiState("waiting-for-credentials"); });
     return () => { active = false; };
@@ -224,12 +257,24 @@ export default function DrapeWorkbench() {
 
   const uploadedCount = Number(Boolean(personFile)) + Number(Boolean(garmentFile));
   const readyToSubmit = useMemo(
-    () => Boolean(personFile && garmentFile && consent && !submitting),
-    [personFile, garmentFile, consent, submitting],
+    () => Boolean((activeJobId || (personFile && garmentFile && consent)) && !submitting),
+    [activeJobId, personFile, garmentFile, consent, submitting],
   );
 
+  function clearPendingRequest() {
+    pendingRequestRef.current = null;
+    try {
+      window.sessionStorage.removeItem(PENDING_REQUEST_STORAGE_KEY);
+    } catch { /* Session storage is optional. */ }
+  }
+
   function setUpload(kind: UploadKind, file: File) {
-    setRenderPair(null);
+    setResultUrl(null);
+    setActiveJobId(null);
+    setRequestUnconfirmed(Boolean(pendingRequestRef.current));
+    try {
+      window.sessionStorage.removeItem("drape-active-job");
+    } catch { /* Storage is optional. */ }
     const preview = URL.createObjectURL(file);
     objectUrls.current.push(preview);
     if (kind === "person") {
@@ -245,7 +290,12 @@ export default function DrapeWorkbench() {
   }
 
   function clearUpload(kind: UploadKind) {
-    setRenderPair(null);
+    setResultUrl(null);
+    setActiveJobId(null);
+    setRequestUnconfirmed(Boolean(pendingRequestRef.current));
+    try {
+      window.sessionStorage.removeItem("drape-active-job");
+    } catch { /* Storage is optional. */ }
     if (kind === "person") {
       if (personPreview) URL.revokeObjectURL(personPreview);
       setPersonFile(null);
@@ -265,41 +315,131 @@ export default function DrapeWorkbench() {
     setPersonPreview(null);
     setGarmentPreview(null);
     setGarmentTitle("");
-    setVolumeShift(3);
     setConsent(false);
     setNotice(null);
     setActiveView("compare");
-    setRenderPair(null);
+    setResultUrl(null);
+    setActiveJobId(null);
+    setRequestUnconfirmed(false);
+    clearPendingRequest();
+    try {
+      window.sessionStorage.removeItem("drape-active-job");
+    } catch { /* Storage is optional. */ }
   }
 
-  async function handlePrepareComparison() {
-    if (!personFile || !garmentFile || !consent || submitting) return;
+  async function handleTryOn() {
+    if (submitting || (!activeJobId && (!personFile || !garmentFile || !consent))) return;
     setSubmitting(true);
-    setNotice({ kind: "info", text: "Checking both photos locally. No image is sent until the Clothsy adapter is verified." });
+    setNotice({ kind: "info", text: activeJobId ? "Checking the existing Clothsy job. No new try-on will be started." : "Preparing and securely uploading both photos to Clothsy…" });
+
+    const pause = (milliseconds: number) => new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+
     try {
-      const form = new FormData();
-      form.set("personPhoto", personFile);
-      form.set("garmentPhoto", garmentFile);
-      form.set("garmentTitle", garmentTitle.trim());
-      form.set("consent", "true");
-      form.set("volumeShift", String(volumeShift));
-      const idempotencyKey = await buildIdempotencyKey(personFile, garmentFile, garmentTitle, volumeShift);
-      const response = await fetch("/api/try-on", {
-        method: "POST",
-        headers: { "Idempotency-Key": idempotencyKey },
-        body: form,
-      });
-      const result = await response.json() as { code?: string; message?: string };
-      if (!response.ok) {
-        setNotice({
-          kind: response.status === 503 || response.status === 501 ? "info" : "error",
-          text: result.message ?? "The comparison could not be prepared.",
+      let jobId = activeJobId;
+      if (!jobId) {
+        if (!personFile || !garmentFile || !consent) return;
+        setResultUrl(null);
+        const fingerprint = await buildRequestFingerprint(personFile, garmentFile, garmentTitle);
+        const pendingRequest = pendingRequestRef.current;
+        if (pendingRequest && pendingRequest.fingerprint !== fingerprint) {
+          throw new Error(
+            "A previous try-on has an unconfirmed outcome. Re-select the exact same person and garment photos to retry it safely; DRAPE will reuse the original idempotency key and avoid starting a duplicate charge."
+          );
+        }
+        const requestKey = pendingRequest?.key ?? crypto.randomUUID().replace(/-/g, "");
+        const pending: PendingTryOnRequest = { key: requestKey, fingerprint, title: garmentTitle.trim() };
+        pendingRequestRef.current = pending;
+        try {
+          window.sessionStorage.setItem(PENDING_REQUEST_STORAGE_KEY, JSON.stringify(pending));
+        } catch { /* In-memory idempotency remains available if storage is blocked. */ }
+        setRequestUnconfirmed(true);
+        const form = new FormData();
+        form.set("personPhoto", personFile);
+        form.set("garmentPhoto", garmentFile);
+        form.set("garmentTitle", garmentTitle.trim());
+        form.set("consent", "true");
+
+        const response = await fetch("/api/try-on", {
+          method: "POST",
+          headers: { "Idempotency-Key": requestKey },
+          body: form,
         });
-        return;
+        const started = await response.json().catch(() => ({})) as { code?: string; message?: string; jobId?: string };
+        if (!response.ok) {
+          if (response.status < 500) {
+            clearPendingRequest();
+            setRequestUnconfirmed(false);
+          }
+          setNotice({
+            kind: response.status >= 500 ? "info" : "error",
+            text: started.message ?? "Clothsy could not start this try-on. Please try again.",
+          });
+          return;
+        }
+        if (!started.jobId) {
+          // Keep the same idempotency key: the provider may have started the job
+          // even if DRAPE could not read the returned job reference.
+          throw new Error("Clothsy accepted the request but DRAPE did not receive its job ID. Retry safely; the same idempotency key will be reused.");
+        }
+        jobId = started.jobId;
+        setActiveJobId(jobId);
+        try { window.sessionStorage.setItem("drape-active-job", jobId); } catch { /* Storage is optional. */ }
+        clearPendingRequest();
+        setRequestUnconfirmed(false);
+        setNotice({ kind: "info", text: "Clothsy is generating your preview. This usually takes under 30 seconds." });
       }
-      setNotice({ kind: "success", text: "Both images passed local preparation." });
-    } catch {
-      setNotice({ kind: "error", text: "The request failed before it reached the try-on service. Check your connection and try again." });
+
+      const deadline = Date.now() + 180_000;
+      let transientFailures = 0;
+      while (Date.now() < deadline) {
+        await pause(2500);
+        let response: Response;
+        try {
+          response = await fetch(`/api/try-on/${encodeURIComponent(jobId)}`, { cache: "no-store" });
+        } catch {
+          transientFailures += 1;
+          if (transientFailures >= 4) throw new Error("DRAPE temporarily lost the status connection. Your existing job has not been replaced; click Check try-on status to continue polling it.");
+          continue;
+        }
+
+        const status = await response.json().catch(() => ({})) as {
+          ok?: boolean; status?: "pending" | "success" | "failed"; resultUrl?: string | null; message?: string;
+        };
+        if (!response.ok) {
+          if (response.status === 404) {
+            setActiveJobId(null);
+            try { window.sessionStorage.removeItem("drape-active-job"); } catch { /* Storage is optional. */ }
+            throw new Error("Clothsy could not find this try-on job. Start a new try-on with the selected photos.");
+          }
+          if (response.status === 429 || response.status === 503 || response.status === 504) {
+            transientFailures += 1;
+            if (transientFailures < 4) continue;
+          }
+          throw new Error(status.message ?? "DRAPE could not check the status of this try-on. Click Check try-on status to retry.");
+        }
+        transientFailures = 0;
+
+        if (status.status === "success" && status.resultUrl) {
+          setResultUrl(status.resultUrl);
+          setActiveJobId(null);
+          try { window.sessionStorage.removeItem("drape-active-job"); } catch { /* Storage is optional. */ }
+          setNotice({ kind: "success", text: "Your Clothsy AI try-on is ready. The generated result is available for 24 hours." });
+          return;
+        }
+        if (status.status === "failed") {
+          setActiveJobId(null);
+          try { window.sessionStorage.removeItem("drape-active-job"); } catch { /* Storage is optional. */ }
+          clearPendingRequest();
+          setRequestUnconfirmed(false);
+          setNotice({ kind: "error", text: status.message ?? "The try-on did not finish. Clothsy reports that the credit has been returned." });
+          return;
+        }
+        setNotice({ kind: "info", text: "Clothsy is still generating your preview…" });
+      }
+
+      setNotice({ kind: "info", text: "This is taking longer than expected. Your existing Clothsy job is still available; click Check try-on status to continue without starting another try-on." });
+    } catch (error) {
+      setNotice({ kind: "error", text: error instanceof Error ? error.message : "The try-on could not be completed. Please retry." });
     } finally {
       setSubmitting(false);
     }
@@ -307,9 +447,9 @@ export default function DrapeWorkbench() {
 
   const apiLabel = apiState === "checking"
     ? "Checking provider"
-    : apiState === "adapter-pending"
-      ? "Credentials detected · adapter pending"
-      : "Provider not connected";
+    : apiState === "configured"
+      ? "Clothsy credentials configured"
+      : "Waiting for credentials";
 
   return (
     <main className="studio-shell" id="top" data-theme={theme}>
@@ -356,8 +496,8 @@ export default function DrapeWorkbench() {
             <h1 id="hero-title">See the piece.<br /><em>Before it’s yours.</em></h1>
           </div>
           <div className="hero-side-copy">
-            <p>Second-hand listings rarely show the whole story. Bring your photo and the seller’s garment image together, then explore two controlled visual variations.</p>
-            <a href="#studio" className="hero-cta">Create a comparison <ArrowIcon /></a>
+            <p>Second-hand listings rarely show the whole story. Bring your photo and the seller’s garment image together to create a real AI try-on preview.</p>
+            <a href="#studio" className="hero-cta">Create a try-on <ArrowIcon /></a>
             <div className="hero-footnote"><span>VISUAL TRY-ON</span><i /><span>NOT A FIT PREDICTION</span></div>
           </div>
         </div>
@@ -428,7 +568,7 @@ export default function DrapeWorkbench() {
             </article>
             <article className="feature-card feature-card-dark">
               <div className="feature-orbit-mark" aria-hidden="true"><i /><i /><i /></div>
-              <div className="feature-card-copy feature-card-copy-light"><span>TWO VARIATIONS</span><h3>Compare two visual volumes.</h3><p>One controlled adjustment, shown two ways.</p></div>
+              <div className="feature-card-copy feature-card-copy-light"><span>AI TRY-ON</span><h3>See the garment on you.</h3><p>One genuine provider-generated preview.</p></div>
               <span className="feature-corner-mark">02</span>
             </article>
             <article className="feature-card feature-card-soft feature-card-plain">
@@ -445,7 +585,7 @@ export default function DrapeWorkbench() {
           </div>
           <div className="principle-rail">
             <div><strong>02</strong><span>source photographs</span><p>You + the listing.</p></div>
-            <div><strong>02</strong><span>visual variations</span><p>Less and more volume.</p></div>
+            <div><strong>01</strong><span>AI try-on preview</span><p>Generated from your two photos.</p></div>
             <div><strong>0</strong><span>fit predictions</span><p>We keep the limit clear.</p></div>
           </div>
         </section>
@@ -454,8 +594,8 @@ export default function DrapeWorkbench() {
           <div className="studio-intro">
             <div>
               <p className="studio-kicker">THE DRAPE STUDIO</p>
-              <h2 id="studio-title">Build your comparison<span>.</span></h2>
-              <p>Two photographs in. Two clearly labelled visual variations to inspect.</p>
+              <h2 id="studio-title">Create your try-on<span>.</span></h2>
+              <p>Two photographs in. One genuine AI-generated preview to inspect.</p>
             </div>
             <div className="studio-intro-actions">
               <div className="studio-progress" aria-label={`${uploadedCount} of 2 source photos selected`}>
@@ -463,7 +603,7 @@ export default function DrapeWorkbench() {
                 <div className="progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={2} aria-valuenow={uploadedCount} aria-label="Source images added"><span style={{ width: `${uploadedCount * 50}%` }} /></div>
                 <span className="progress-hint">{uploadedCount === 2 ? "Both sources added" : `${2 - uploadedCount} more ${2 - uploadedCount === 1 ? "image" : "images"} to add`}</span>
               </div>
-              <button className="reset-button" type="button" onClick={resetStudio}>Reset studio <span>↺</span></button>
+              <button className="reset-button" type="button" onClick={resetStudio} disabled={submitting || Boolean(activeJobId) || requestUnconfirmed}>Reset studio <span>↺</span></button>
             </div>
           </div>
 
@@ -475,37 +615,30 @@ export default function DrapeWorkbench() {
               </div>
 
               <div className="upload-stack">
-                <UploadCard kind="person" file={personFile} preview={personPreview} busy={submitting} onFile={(file) => setUpload("person", file)} onClear={() => clearUpload("person")} onError={(text) => setNotice({ kind: "error", text })} />
-                <UploadCard kind="garment" file={garmentFile} preview={garmentPreview} busy={submitting} onFile={(file) => setUpload("garment", file)} onClear={() => clearUpload("garment")} onError={(text) => setNotice({ kind: "error", text })} />
+                <UploadCard kind="person" file={personFile} preview={personPreview} busy={submitting || Boolean(activeJobId)} onFile={(file) => setUpload("person", file)} onClear={() => clearUpload("person")} onError={(text) => setNotice({ kind: "error", text })} />
+                <UploadCard kind="garment" file={garmentFile} preview={garmentPreview} busy={submitting || Boolean(activeJobId)} onFile={(file) => setUpload("garment", file)} onClear={() => clearUpload("garment")} onError={(text) => setNotice({ kind: "error", text })} />
               </div>
 
               <div className="form-divider" />
               <div className="field-block">
                 <label htmlFor="garment-title">Name this piece <span>OPTIONAL</span></label>
-                <input id="garment-title" type="text" value={garmentTitle} onChange={(event) => setGarmentTitle(event.target.value)} placeholder="e.g. Vintage leather jacket" maxLength={120} />
-              </div>
-
-              <div className="volume-control">
-                <div className="volume-heading"><div><h4>Simulated volume</h4><p>Set the visual difference between both previews.</p></div><strong>±{volumeShift}<small>%</small></strong></div>
-                <input aria-label="Simulated volume adjustment" type="range" min="2" max="4" step="1" value={volumeShift} onChange={(event) => setVolumeShift(Number(event.target.value) as 2 | 3 | 4)} />
-                <div className="range-labels"><span>Subtle</span><span>More visible</span></div>
-                <div className="variation-pills"><span>−{volumeShift}% volume</span><span>+{volumeShift}% volume</span></div>
+                <input id="garment-title" type="text" value={garmentTitle} disabled={submitting || Boolean(activeJobId) || requestUnconfirmed} onChange={(event) => setGarmentTitle(event.target.value)} placeholder="e.g. Vintage leather jacket" maxLength={120} />
               </div>
 
               <div className="consent-row">
                 <label className="consent-control">
-                  <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} />
+                  <input type="checkbox" checked={consent} disabled={submitting || Boolean(activeJobId) || requestUnconfirmed} onChange={(event) => setConsent(event.target.checked)} />
                   <span className="checkmark" aria-hidden="true" />
-                  <span>I confirm the person is an adult and I have permission to use this photo.</span>
+                  <span>I confirm the person pictured is 18 or older and has agreed to this try-on. I have the right to use the garment image. I understand both photos and the generated result are sent to Clothsy AI and retained for 90 days for quality checks and AI training/improvement. I understand the generated result has a temporary link that anyone with the link can open for 24 hours.</span>
                 </label>
-                <p><LockIcon /> Your images remain private until processing is enabled.</p>
+                <p><LockIcon /> Images are uploaded to Clothsy only after you submit. <a href="https://clothsyai.fabricvton.com/photos-and-ai" target="_blank" rel="noreferrer">Read Clothsy’s photo policy</a>.</p>
               </div>
 
-              <button className="primary-action" type="button" disabled={!readyToSubmit} onClick={handlePrepareComparison}>
-                <span>{submitting ? "Preparing images…" : "Prepare comparison"}</span>
+              <button className="primary-action" type="button" disabled={!readyToSubmit} onClick={handleTryOn}>
+                <span>{submitting ? "Generating preview…" : activeJobId ? "Check try-on status" : requestUnconfirmed ? "Retry same request" : "Generate AI try-on"}</span>
                 {!submitting ? <ArrowIcon /> : <span className="button-loader" aria-hidden="true" />}
               </button>
-              <p className="action-caption">No checkout. No physical-fit prediction.</p>
+              <p className="action-caption">Each successful try-on uses one Clothsy credit. Failed runs are refunded. No physical-fit prediction.</p>
               {notice && (
                 <div className={`notice notice-${notice.kind}`} role={notice.kind === "error" ? "alert" : "status"}>
                   <span className="notice-icon" aria-hidden="true">{notice.kind === "error" ? "!" : notice.kind === "success" ? "✓" : "i"}</span>
@@ -517,25 +650,24 @@ export default function DrapeWorkbench() {
 
             <section className="canvas-panel panel" aria-labelledby="canvas-title">
               <div className="canvas-panel-heading">
-                <div><span className="panel-kicker">THE PREVIEW</span><h3 id="canvas-title">Comparison canvas</h3></div>
+                <div><span className="panel-kicker">THE PREVIEW</span><h3 id="canvas-title">Try-on preview</h3></div>
                 <div className="canvas-controls" role="group" aria-label="Preview mode">
-                  <button type="button" className={activeView === "compare" ? "active" : ""} onClick={() => setActiveView("compare")}>Compare</button>
-                  <button type="button" className={activeView === "change" ? "active" : ""} onClick={() => setActiveView("change")}>Change layer</button>
+                  <button type="button" className={activeView === "compare" ? "active" : ""} onClick={() => setActiveView("compare")}>Result</button>
+                  <button type="button" className={activeView === "change" ? "active" : ""} onClick={() => setActiveView("change")}>Inspect details</button>
                 </div>
               </div>
 
               <ComparisonInspector
                 view={activeView}
-                renderPair={renderPair}
+                resultUrl={resultUrl}
                 sourceGarmentPreview={garmentPreview}
-                volumeShift={volumeShift}
               />
 
-              <div className="canvas-bottomline"><span><i /> Preview engine: {apiState === "checking" ? "checking" : "not yet connected"}</span><span>SIMULATED VOLUME ≠ GARMENT SIZE</span></div>
+              <div className="canvas-bottomline"><span><i /> Preview engine: {apiState === "checking" ? "checking" : apiState === "configured" ? "credentials configured" : "waiting for credentials"}</span><span>AI PREVIEW ≠ FIT PREDICTION</span></div>
               <div className="integrity-card">
                 <span className="integrity-symbol">↗</span>
-                <div><strong>Visual fidelity, not fit prediction.</strong><p>Clothsy provides a visual try-on. DRAPE’s ± volume setting is a controlled image simulation, not a size measurement or physical fit assessment.</p></div>
-                <span className="integrity-status">Provider pending</span>
+                <div><strong>AI visual preview, not fit prediction.</strong><p>Clothsy generates an image of the person wearing the garment. It is not a size measurement, garment-accuracy score or guarantee of physical fit.</p></div>
+                <span className="integrity-status">{resultUrl ? "Result ready" : apiState === "configured" ? "Credentials configured" : "Awaiting credentials"}</span>
               </div>
             </section>
           </div>
@@ -543,7 +675,7 @@ export default function DrapeWorkbench() {
 
         <section className="method-strip" aria-label="How to use DRAPE">
           <div><span>01</span><strong>Bring the listing</strong><p>Use the photos the seller actually posted.</p></div>
-          <div><span>02</span><strong>See two variations</strong><p>Compare controlled visual volume changes.</p></div>
+          <div><span>02</span><strong>Generate a preview</strong><p>Clothsy creates one real AI try-on image.</p></div>
           <div><span>03</span><strong>Decide with context</strong><p>Use the preview as visual reference, not fit advice.</p></div>
         </section>
 
