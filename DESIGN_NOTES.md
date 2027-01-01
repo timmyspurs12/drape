@@ -1,43 +1,32 @@
-# DRAPE reference-inspired landing-page redesign
+# DRAPE design notes
 
-## Direction
+## Quality definition
 
-This revision translates the uploaded Carty landing-page reference into DRAPE's own product identity. It borrows the visual rhythm and composition, not the reference brand, copy, or financial product assets.
+DRAPE should feel like a considered fashion-editorial tool: a distinctive, calm presentation wrapped around a trustworthy, straightforward try-on workflow.
 
 ## Visual system
 
-- Large near-black hero with rounded lower corners.
-- Header navigation set within the hero.
-- Asymmetric headline and supporting copy/CTA.
-- Original generated garment triptych as a wide hero visual.
-- Centered circular explore marker crossing the hero-to-page transition.
-- Light editorial feature section with a four-tile, asymmetric feature grid and one dark tile.
-- Explanatory principles section with truthful product facts (two source photos, two simulated variations, no fit predictions).
-- Dark comparison studio embedded in the light page.
-- Chartreuse primary action, restrained ink/grey neutrals and no CSS gradients.
+- **Display type:** Bodoni Moda, selected for its fashion-editorial contrast and expressive forms.
+- **Interface type:** Source Sans 3, selected for legibility in compact controls and longer consent text.
+- **Surfaces:** ink and near-black hero surfaces, cool slate workbench panels and light neutral content sections.
+- **Accent:** restrained lime for the primary action and meaningful interaction states.
+- **Imagery:** fashion-focused garment studies and model photography, kept separate from genuine provider-generated results.
+- **Composition:** asymmetrical editorial hero, garment imagery, a clear workbench split between source inputs and output inspection, and a compact integrity statement.
 
-## Preserved behaviour
+## Interaction principles
 
-- Person and garment photo selection, drag/drop, compression and preview.
-- Consent gate, volume selector and idempotency key generation.
-- Existing `/api/status` and `/api/try-on` request flow.
-- Existing compare/change-layer view and truthful pending-provider states.
-- No fabricated Clothsy renders, fit claims or fidelity scores.
+- Keep source upload, consent and generation states explicit.
+- Make it clear when images are sent to Clothsy.
+- Distinguish a pending job from a completed result.
+- Display only the real provider-generated image; do not fabricate alternate outputs.
+- Keep zoom, pan and manual garment-region inspection available for visual exploration.
+- Never describe a visual result as a size recommendation or physical-fit prediction.
 
-## Added visual asset
+## Design references
 
-`public/images/drape-fashion-stack.webp` is an original AI-generated editorial garment composition created for DRAPE. It is artwork only; it is not represented as a live try-on output.
+- `UNVIBE.md` is included as a design-quality reference and credits its author in the source file.
+- The landing-page composition was informed by an uploaded Carty reference; DRAPE uses its own name, copy, colours and fashion product assets.
 
-## Files in this patch
+## Retired concept
 
-- `components/drape-workbench.tsx`
-- `app/globals.css`
-- `public/images/drape-fashion-stack.webp`
-- `public/images/drape-editorial-hero.webp` (retained feature image)
-
-## Validation performed in this environment
-
-- TypeScript TSX syntax parse: passed, zero parse diagnostics.
-- PostCSS stylesheet parse: passed.
-- CSS gradients: none.
-- Full Next.js build/browser visual QA: not run here. Run locally in Ubuntu after applying.
+An earlier prototype used two simulated volume variations. That concept was removed when the real Clothsy API contract was implemented: the API returns one genuine try-on image per request and does not expose a size or volume-adjustment parameter. Old screenshots and wording that refer to two sizes or simulated volume should not be used in the submission.
